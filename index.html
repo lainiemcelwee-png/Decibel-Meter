@@ -40,6 +40,11 @@
     <button id="reset">Reset</button>
   </div>
   <div>
+    <button id="export" disabled>Download CSV</button>
+    <button id="clear">Clear log</button>
+  </div>
+  <div class="unit"><span id="count">0</span> seconds logged</div>
+  <div>
     <select id="weight" aria-label="Frequency weighting">
       <option value="A">A weighting</option>
       <option value="Z">No weighting</option>
@@ -59,11 +64,26 @@ const $ = id => document.getElementById(id);
 let ctx, stream, analyser, buf, raf, last;
 let ms = 0, min = Infinity, max = -Infinity, energy = 0, time = 0, warm = 0;
 const history = [];
+const log = [];   // one row per second, kept until Clear log or page reload
+let sec = null, lock = null;
+
+const pad = n => String(n).padStart(2, '0');
+const stamp = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+
+function flush() {
+  if (!sec) return;
+  const avg = Math.max(0, 10 * Math.log10(sec.energy / sec.time) + sec.off);
+  log.push([stamp(sec.start), avg.toFixed(1), sec.min.toFixed(1), sec.max.toFixed(1), sec.weight, sec.speed, sec.off, sec.time.toFixed(2)]);
+  sec = null;
+  $('count').textContent = log.length;
+  $('export').disabled = false;
+}
 
 try { const s = localStorage.getItem('dbOffset'); if (s) $('offset').value = s; } catch (e) {}
 $('offVal').textContent = $('offset').value;
 
 function reset() {
+  sec = null;
   min = Infinity; max = -Infinity; energy = 0; time = 0; history.length = 0;
   $('min').textContent = $('avg').textContent = $('max').textContent = '--';
   draw();
@@ -118,6 +138,7 @@ async function start() {
     analyser.connect(mute).connect(ctx.destination);
     ms = 0; warm = 0; last = performance.now();
     $('start').textContent = 'Stop';
+    try { lock = await navigator.wakeLock.request('screen'); } catch (e) {}
     raf = requestAnimationFrame(tick);
   } catch (e) {
     stop();
@@ -128,6 +149,9 @@ async function start() {
 
 function stop() {
   cancelAnimationFrame(raf);
+  flush();
+  if (lock) lock.release().catch(() => {});
+  lock = null;
   if (stream) stream.getTracks().forEach(t => t.stop());
   if (ctx) ctx.close();
   stream = ctx = null;
@@ -155,6 +179,11 @@ function tick(now) {
     $('avg').textContent = avg.toFixed(0);
     $('fill').style.width = Math.min(100, db / 120 * 100) + '%';
     $('fill').style.background = db < 70 ? '#3ecf8e' : db < 85 ? '#f5c542' : '#ef4444';
+    if (!sec) sec = { start: new Date(), energy: 0, time: 0, min: Infinity, max: -Infinity, off,
+      weight: $('weight').value === 'A' ? 'A' : 'none', speed: $('speed').value === '1' ? 'Slow' : 'Fast' };
+    sec.energy += mean * dt; sec.time += dt;
+    sec.min = Math.min(sec.min, db); sec.max = Math.max(sec.max, db);
+    if (sec.time >= 1) flush();
     history.push(db);
     if (history.length > 400) history.shift();
     draw();
@@ -172,6 +201,21 @@ function draw() {
 
 $('start').onclick = () => stream ? stop() : start();
 $('reset').onclick = reset;
+$('export').onclick = () => {
+  const head = 'time,average_db,min_db,max_db,weighting,response,offset_db,seconds';
+  const csv = [head, ...log.map(r => r.join(','))].join('\r\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = 'decibel-log-' + stamp(new Date()).replace(/[ :]/g, '-') + '.csv';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$('clear').onclick = () => {
+  if (log.length && !confirm('Delete the logged readings?')) return;
+  log.length = 0; sec = null;
+  $('count').textContent = 0;
+  $('export').disabled = true;
+};
 $('offset').oninput = () => {
   $('offVal').textContent = $('offset').value;
   try { localStorage.setItem('dbOffset', $('offset').value); } catch (e) {}
