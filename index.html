@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Decibel Meter</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; background:#111418; color:#eef1f4; font-family:system-ui,sans-serif; text-align:center; }
+  main { max-width:420px; margin:0 auto; padding:24px 16px; }
+  h1 { font-size:1.2rem; font-weight:600; }
+  #db { font-size:6rem; font-weight:700; font-variant-numeric:tabular-nums; line-height:1.1; }
+  .unit { color:#9aa4af; }
+  .bar { height:14px; background:#262c33; border-radius:7px; overflow:hidden; margin:16px 0; }
+  #fill { height:100%; width:0; background:#3ecf8e; }
+  .stats { display:flex; justify-content:space-around; margin-bottom:16px; }
+  .stats b { display:block; font-size:1.6rem; font-variant-numeric:tabular-nums; }
+  canvas { width:100%; height:120px; background:#1a1f25; border-radius:8px; }
+  button, select { font:inherit; padding:10px 18px; margin:6px; border-radius:8px; border:1px solid #3a424c; background:#222830; color:inherit; }
+  #start { background:#2563eb; border-color:#2563eb; }
+  label { display:block; margin-top:16px; }
+  input[type=range] { width:100%; }
+  small { color:#9aa4af; display:block; margin-top:12px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Decibel Meter</h1>
+  <div id="db">--</div>
+  <div class="unit" id="unit">dBA (estimated)</div>
+  <div class="bar"><div id="fill"></div></div>
+  <div class="stats">
+    <div>Min<b id="min">--</b></div>
+    <div>Avg<b id="avg">--</b></div>
+    <div>Max<b id="max">--</b></div>
+  </div>
+  <canvas id="chart" width="800" height="240"></canvas>
+  <div>
+    <button id="start">Start</button>
+    <button id="reset">Reset</button>
+  </div>
+  <div>
+    <select id="weight" aria-label="Frequency weighting">
+      <option value="A">A weighting</option>
+      <option value="Z">No weighting</option>
+    </select>
+    <select id="speed" aria-label="Response speed">
+      <option value="0.125">Fast</option>
+      <option value="1">Slow</option>
+    </select>
+  </div>
+  <label>Calibration offset: <span id="offVal"></span> dB
+    <input type="range" id="offset" min="50" max="140" step="1" value="94">
+  </label>
+  <small id="msg">To calibrate, play a steady sound and move the slider until this matches a reference meter. Audio is never recorded or uploaded.</small>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let ctx, stream, analyser, buf, raf, last;
+let ms = 0, min = Infinity, max = -Infinity, energy = 0, time = 0, warm = 0;
+const history = [];
+
+try { const s = localStorage.getItem('dbOffset'); if (s) $('offset').value = s; } catch (e) {}
+$('offVal').textContent = $('offset').value;
+
+function reset() {
+  min = Infinity; max = -Infinity; energy = 0; time = 0; history.length = 0;
+  $('min').textContent = $('avg').textContent = $('max').textContent = '--';
+  draw();
+}
+
+// Second order analog section (b, a in powers s^2, s, 1) to digital via bilinear transform
+function bilinear(b, a, fs) {
+  const k = 2 * fs;
+  const t = p => [p[0]*k*k + p[1]*k + p[2], 2*p[2] - 2*p[0]*k*k, p[0]*k*k - p[1]*k + p[2]];
+  const B = t(b), A = t(a);
+  return [B.map(v => v / A[0]), A.map(v => v / A[0])];
+}
+
+function aWeighting(c) {
+  const w = f => 2 * Math.PI * f;
+  const w1 = w(20.598997), w2 = w(107.65265), w3 = w(737.86223), w4 = w(12194.217);
+  const nodes = [
+    [[1,0,0], [1, 2*w1, w1*w1]],
+    [[1,0,0], [1, w2+w3, w2*w3]],
+    [[0,0,w4*w4], [1, 2*w4, w4*w4]]
+  ].map(([b,a]) => c.createIIRFilter(...bilinear(b, a, c.sampleRate)));
+  // Normalize to 0 dB at 1 kHz
+  let mag = 1;
+  const m = new Float32Array(1), p = new Float32Array(1);
+  nodes.forEach(n => { n.getFrequencyResponse(new Float32Array([1000]), m, p); mag *= m[0]; });
+  const gain = c.createGain();
+  gain.gain.value = 1 / mag;
+  nodes[0].connect(nodes[1]).connect(nodes[2]).connect(gain);
+  return { input: nodes[0], output: gain };
+}
+
+async function start() {
+  $('start').disabled = true;
+  try {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation:false, noiseSuppression:false, autoGainControl:false }
+    });
+    await ctx.resume();
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    buf = new Float32Array(analyser.fftSize);
+    if ($('weight').value === 'A') {
+      const f = aWeighting(ctx);
+      src.connect(f.input); f.output.connect(analyser);
+    } else {
+      src.connect(analyser);
+    }
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    analyser.connect(mute).connect(ctx.destination);
+    ms = 0; warm = 0; last = performance.now();
+    $('start').textContent = 'Stop';
+    raf = requestAnimationFrame(tick);
+  } catch (e) {
+    stop();
+    $('msg').textContent = 'Could not access the microphone. Allow mic access and open this page over https. (' + e.name + ')';
+  }
+  $('start').disabled = false;
+}
+
+function stop() {
+  cancelAnimationFrame(raf);
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  if (ctx) ctx.close();
+  stream = ctx = null;
+  $('start').textContent = 'Start';
+}
+
+function tick(now) {
+  const dt = Math.min((now - last) / 1000, 0.25);
+  last = now;
+  analyser.getFloatTimeDomainData(buf);
+  let sum = 0;
+  for (const v of buf) sum += v * v;
+  const mean = sum / buf.length;
+  ms += (mean - ms) * (1 - Math.exp(-dt / +$('speed').value));
+  warm += dt;
+  if (warm > 0.5 && ms > 0) {   // skip mic startup
+    const off = +$('offset').value;
+    const db = Math.max(0, 10 * Math.log10(ms) + off);
+    min = Math.min(min, db); max = Math.max(max, db);
+    energy += mean * dt; time += dt;
+    const avg = Math.max(0, 10 * Math.log10(energy / time) + off);
+    $('db').textContent = db.toFixed(0);
+    $('min').textContent = min.toFixed(0);
+    $('max').textContent = max.toFixed(0);
+    $('avg').textContent = avg.toFixed(0);
+    $('fill').style.width = Math.min(100, db / 120 * 100) + '%';
+    $('fill').style.background = db < 70 ? '#3ecf8e' : db < 85 ? '#f5c542' : '#ef4444';
+    history.push(db);
+    if (history.length > 400) history.shift();
+    draw();
+  }
+  raf = requestAnimationFrame(tick);
+}
+
+function draw() {
+  const c = $('chart'), g = c.getContext('2d');
+  g.clearRect(0, 0, c.width, c.height);
+  g.strokeStyle = '#60a5fa'; g.lineWidth = 3; g.beginPath();
+  history.forEach((v, i) => g[i ? 'lineTo' : 'moveTo'](i * 2, c.height - Math.min(v, 120) / 120 * c.height));
+  g.stroke();
+}
+
+$('start').onclick = () => stream ? stop() : start();
+$('reset').onclick = reset;
+$('offset').oninput = () => {
+  $('offVal').textContent = $('offset').value;
+  try { localStorage.setItem('dbOffset', $('offset').value); } catch (e) {}
+  reset();
+};
+$('weight').onchange = () => {
+  $('unit').textContent = $('weight').value === 'A' ? 'dBA (estimated)' : 'dB (estimated)';
+  reset();
+  if (stream) { stop(); start(); }
+};
+</script>
+</body>
+</html>
